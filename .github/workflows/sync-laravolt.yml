@@ -1,0 +1,185 @@
+name: Sync laravolt
+
+# Every week: rebuild src/regions.json from the newest laravolt/indonesia release. When the data
+# changed, add the next patch version to package.json and CHANGELOG.md, open a pull request, run the
+# full CI on it, then merge it, publish that version to npm and release it. Any failure opens (or
+# updates) an issue.
+#
+# Publishing uses npm trusted publishing (OIDC), so there is no token: on npmjs.com, add this
+# repository and the workflow file sync-laravolt.yml as the trusted publisher of peeknik.
+
+on:
+  schedule:
+    - cron: '0 2 * * 1'
+  workflow_dispatch:
+
+permissions:
+  actions: write
+  contents: write
+  issues: write
+  pull-requests: write
+
+concurrency:
+  group: sync-laravolt
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build region data
+    runs-on: ubuntu-latest
+    outputs:
+      changed: ${{ steps.build.outputs.changed }}
+      branch: ${{ steps.build.outputs.branch }}
+      tag: ${{ steps.build.outputs.tag }}
+      version: ${{ steps.build.outputs.version }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      # GitHub turns a public repo's schedule off after 60 days without a commit; quiet laravolt
+      # months must not stop the sync.
+      - name: Keep the schedule enabled
+        run: gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/sync-laravolt.yml/enable"
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+
+      - name: Clone laravolt/indonesia
+        run: git clone --quiet --filter=blob:none --no-checkout https://github.com/laravolt/indonesia.git "$RUNNER_TEMP/laravolt"
+
+      - name: Rebuild and open a pull request
+        id: build
+        run: |
+          node scripts/build-regions.mjs --laravolt="$RUNNER_TEMP/laravolt" \
+            --summary="$RUNNER_TEMP/summary.md" --changelog="$RUNNER_TEMP/changelog.md"
+
+          if git diff --quiet -- src/regions.json; then
+            echo "Region data is already up to date."
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          last=$(git tag --list 'v[0-9]*' --sort=-v:refname | head -n 1)
+
+          if [ -z "$last" ]; then
+            echo "No release tag to bump; tag the first release by hand." >&2
+            exit 1
+          fi
+
+          IFS=. read -r major minor patch <<< "${last#v}"
+          version="$major.$minor.$((patch + 1))"
+          tag=$(node -p 'require("./src/regions.json").source.tag')
+          branch="sync/laravolt-$tag-$GITHUB_RUN_ID"
+
+          npm version "$version" --no-git-tag-version
+          node scripts/changelog-entry.mjs --version="$version" --line="$RUNNER_TEMP/changelog.md"
+
+          # An earlier sync that failed its checks is superseded by this one.
+          gh pr list --state open --json number,headRefName \
+            --jq '.[] | select(.headRefName | startswith("sync/laravolt-")) | .number' |
+            while read -r number; do
+              gh pr close "$number" --delete-branch --comment "Superseded by the sync of run $GITHUB_RUN_ID."
+            done
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -c "$branch"
+          git add src/regions.json package.json package-lock.json CHANGELOG.md
+          git commit -m "chore: sync region data from laravolt $tag"
+          git push origin "$branch"
+
+          gh pr create --base main --head "$branch" \
+            --title "chore: sync region data from laravolt $tag (v$version)" \
+            --body-file "$RUNNER_TEMP/summary.md"
+
+          {
+            echo "changed=true"
+            echo "branch=$branch"
+            echo "tag=$tag"
+            echo "version=$version"
+          } >> "$GITHUB_OUTPUT"
+
+  test:
+    name: CI
+    needs: build
+    if: needs.build.outputs.changed == 'true'
+    uses: ./.github/workflows/ci.yml
+    with:
+      ref: ${{ needs.build.outputs.branch }}
+
+  release:
+    name: Merge, publish and release
+    needs: [build, test]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+      id-token: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      BRANCH: ${{ needs.build.outputs.branch }}
+      LARAVOLT_TAG: ${{ needs.build.outputs.tag }}
+      VERSION: ${{ needs.build.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      # Each step skips what an earlier attempt already did, so "Re-run failed jobs" finishes it.
+      - name: Merge the pull request
+        run: |
+          if [ "$(gh pr view "$BRANCH" --json state --jq .state)" != "MERGED" ]; then
+            gh pr merge "$BRANCH" --squash --delete-branch
+          fi
+
+          git fetch --quiet origin main
+          git checkout --quiet "$(gh pr view "$BRANCH" --json mergeCommit --jq .mergeCommit.oid)"
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          registry-url: 'https://registry.npmjs.org'
+
+      - name: Publish to npm
+        run: |
+          if [ -z "$(npm view "peeknik@$VERSION" version 2>/dev/null)" ]; then
+            npm ci
+            npm publish
+          fi
+
+      - name: Release
+        run: |
+          if ! gh release view "v$VERSION" > /dev/null 2>&1; then
+            gh pr view "$BRANCH" --json body --jq .body > "$RUNNER_TEMP/notes.md"
+            gh release create "v$VERSION" --target "$(git rev-parse HEAD)" \
+              --title "v$VERSION" --notes-file "$RUNNER_TEMP/notes.md"
+          fi
+
+          echo "Released v$VERSION with laravolt $LARAVOLT_TAG."
+
+  report:
+    name: Report a failure
+    needs: [build, test, release]
+    if: failure()
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - name: Open or update the issue
+        run: |
+          title="Laravolt sync failed"
+          number=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "\"$title\" in:title" --json number --jq '.[0].number // empty')
+          body="The weekly laravolt sync failed: $RUN_URL
+
+          If laravolt changed its CSV layout, scripts/build-regions.mjs names the file and line it could not read. If only publishing failed, re-run the failed jobs."
+
+          if [ -n "$number" ]; then
+            gh issue comment "$number" --repo "$GITHUB_REPOSITORY" --body "$body"
+          else
+            gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body "$body"
+          fi

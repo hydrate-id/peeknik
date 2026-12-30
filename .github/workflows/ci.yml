@@ -1,0 +1,96 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  # The laravolt sync runs this on its branch before it merges and releases.
+  workflow_call:
+    inputs:
+      ref:
+        description: Branch or commit to test
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ inputs.ref || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    name: Tests (Node ${{ matrix.node }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ['18', '20', '22', '24']
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || '' }}
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: ${{ matrix.node }}
+
+      - run: npm ci
+
+      - run: npm test
+
+      - name: Build and load the package
+        run: |
+          npm run build
+          node -e "const p = require('./dist'); if (!p.isValid(p.generate())) process.exit(1)"
+
+  quality:
+    name: Code quality
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || '' }}
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+
+      - run: npm ci
+
+      - name: Keep zero runtime dependencies
+        run: |
+          node -e "if (Object.keys(require('./package.json').dependencies ?? {}).length) { console.error('No runtime dependencies allowed'); process.exit(1) }"
+
+      - name: Code style
+        run: npm run format:check
+
+      - name: Type check
+        run: npx tsc --noEmit
+
+      - name: No eval or shell calls in the library
+        run: |
+          if grep -rnE '\b(eval|Function)\s*\(|child_process' src/*.ts; then
+            echo "src/ must not run code or shell commands" >&2
+            exit 1
+          fi
+
+  data:
+    name: Region data matches laravolt
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || '' }}
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+
+      - name: Clone laravolt/indonesia
+        run: git clone --quiet --filter=blob:none --no-checkout https://github.com/laravolt/indonesia.git "$RUNNER_TEMP/laravolt"
+
+      - name: Rebuild from the recorded tag and compare
+        run: node scripts/build-regions.mjs --laravolt="$RUNNER_TEMP/laravolt" --check
