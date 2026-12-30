@@ -1,7 +1,7 @@
 {
   "name": "peeknik",
-  "version": "0.1.0",
-  "description": "Take a peek at the NIK details",
+  "version": "1.0.0",
+  "description": "Validate and parse Indonesian NIK and KK numbers, with region data from laravolt/indonesia that keeps codes from before a region split",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "files": [
@@ -10,18 +10,24 @@
   "scripts": {
     "prebuild": "rimraf ./dist",
     "build": "tsc",
-    "test": "tsx --test src/**/*.test.ts",
-    "prepublish": "npm run build"
+    "test": "tsx --test src/*.test.ts",
+    "format:check": "prettier --check src/*.ts scripts/*.mjs",
+    "prepublishOnly": "npm run build"
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/qopiku/peeknik.git"
+    "url": "git+https://github.com/hydrate-id/peeknik.git"
   },
   "keywords": [
     "nik",
+    "kk",
     "ktp",
+    "kartu keluarga",
     "indonesia",
-    "nik-parser"
+    "nik-parser",
+    "validation",
+    "kemendagri",
+    "wilayah"
   ],
   "author": {
     "name": "Suluh S",
@@ -30,9 +36,9 @@
   },
   "license": "Apache-2.0",
   "bugs": {
-    "url": "https://github.com/qopiku/peeknik/issues"
+    "url": "https://github.com/hydrate-id/peeknik/issues"
   },
-  "homepage": "https://github.com/qopiku/peeknik#readme",
+  "homepage": "https://github.com/hydrate-id/peeknik#readme",
   "prettier": {
     "trailingComma": "es5",
     "semi": false,
@@ -45,8 +51,12 @@
   },
   "devDependencies": {
     "@types/node": "^18.15.0",
+    "prettier": "^3.10.3",
     "rimraf": "^5.0.0",
     "tsx": "^4.0.0",
     "typescript": "^5.0.0"
+  },
+  "engines": {
+    "node": ">=18"
   }
 }
